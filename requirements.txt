@@ -1,0 +1,9 @@
+telebot
+requests
+pyTelegramBotAPI
+psutil
+protobuf
+pycryptodome
+PyJWT
+protobuf-decoder
+cryptography
