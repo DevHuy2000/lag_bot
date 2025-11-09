@@ -35,6 +35,10 @@ connected_clients_lock = threading.Lock()
 active_spam_targets = {}
 active_spam_lock = threading.Lock()
 activation_codes = {}
+# Thêm biến kiểm soát tiến trình Lag
+lag_queue = [] # Hàng đợi chứa các lệnh Lag
+lag_queue_lock = threading.Lock() # Khóa để đảm bảo an toàn cho hàng đợi
+lag_process_running = False # Cờ báo hiệu có tiến trình Lag nào đang chạy hay không
 
 #TiMp GrOuPs
 allowed_groups_cache = {}
@@ -721,7 +725,7 @@ def execute_blrx_command(client, teamcode, name, user_id, client_number):
                     try:
                         client.CliEnts2.send(JoinTeamCode(teamcode, client.key, client.iv))
                         client.CliEnts2.send(GhostPakcet(idT, name, sq, client.key, client.iv))
-                        time.sleep(0.1)
+                        time.sleep(0.01)
                         client.CliEnts2.send(ExitBot('000000', client.key, client.iv))
                         client.CliEnts2.send(GhostPakcet(idT, name, sq, client.key, client.iv))
                     except Exception as e:
@@ -743,24 +747,81 @@ def execute_lag_command(client, teamcode, user_id, client_number):
     try:
         
         if hasattr(client, 'CliEnts2') and client.CliEnts2 and hasattr(client, 'key') and client.key and hasattr(client, 'iv') and client.iv:
-            
+   
             for i in range(400):
                 try:
                     client.CliEnts2.send(JoinTeamCode(teamcode, client.key, client.iv))
                     client.CliEnts2.send(ExitBot('000000', client.key, client.iv))
-                    time.sleep(0.1)
+                
+                    time.sleep(0.01)
                 except Exception as e:
                     break
             
             success = True
             
         else:
+           
             pass
             
     except Exception as e:
         pass
     
     return success
+
+# LaG QUEUE WORKER
+def lag_process_worker():
+    global lag_process_running
+    
+    while True:
+        # Lấy lệnh tiếp theo từ hàng đợi
+        command_data = None
+        with lag_queue_lock:
+            if lag_queue:
+                command_data = lag_queue.pop(0)
+            else:
+                # Nếu hàng đợi trống, đặt cờ running là False và thoát worker
+                lag_process_running = False
+                break 
+
+        message = command_data['message']
+        teamcode = command_data['teamcode']
+        user_id = command_data['user_id']
+        
+        # Báo cho người dùng biết lệnh đang được chạy
+        temp_message_id = send_temp_message(message.chat.id, f"⏳ <b>Đang thực hiện lệnh Lag từ hàng đợi</b>\n"
+                                                              f"🏷️TeamCode : <code>{teamcode}</code>\n"
+                                                              f"👤 Người dùng: <code>{user_id}</code>", 
+                                                              reply_to_message_id=message.message_id)
+        
+        # Thực hiện lệnh lag
+        clients_list = get_random_accounts(15) 
+        threads = []
+        results = []
+        
+        for i, client in enumerate(clients_list, 1):
+            thread = threading.Thread(target=lambda c=client, r=results: r.append(execute_lag_command(c, teamcode, user_id, i)))
+            threads.append(thread)
+            thread.start()
+        
+        # Chờ các thread kết thúc
+        for thread in threads:
+            # Chờ tối đa 20 giây cho mỗi tài khoản để hoàn thành lệnh
+            thread.join(timeout=20) 
+            
+        success_count = sum(results)
+        
+        # Gửi kết quả
+        if temp_message_id:
+            delete_message(message.chat.id, temp_message_id)
+            
+        bot.send_message(message.chat.id, f"✅ <b>Quá trình Lag đã hoàn tất</b>\n"
+                                           f"🏷️TeamCode : <code>{teamcode}</code>\n"
+                                           f"📝 Đã gửi lệnh với {len(clients_list)} tài khoản", 
+                                           reply_to_message_id=message.message_id)
+        log_action("LAG_COMMAND_COMPLETED", user_id, f"TeamCode: {teamcode}")
+        update_user_activity(user_id)
+        
+        time.sleep(1) # Nghỉ 1 giây trước khi kiểm tra lệnh tiếp theo
 
 #C OnLiNe MeRo KInG SeT
 class FF_CLient():
@@ -1351,7 +1412,7 @@ def handle_ghost_command(message):
             f"👻 Ghost Name : {name}",
             reply_to_message_id=message.message_id)
         
-        clients_list = get_random_accounts(15)
+        clients_list = get_random_accounts(60)
         
         if not clients_list:
             if temp_message_id:
@@ -1369,7 +1430,7 @@ def handle_ghost_command(message):
             thread.start()
         
         for thread in threads:
-            thread.join(timeout=10)
+            thread.join(timeout=35)
         
         success_count = sum(results)
         
@@ -1393,68 +1454,62 @@ def handle_ghost_command(message):
 # LaG MsG SeT
 @bot.message_handler(func=lambda message: is_command(message, 'lag'))
 def handle_lag_command(message):
+    global lag_process_running
     if not should_respond(message):
         return silent_ignore(message)
-        
     user_id = message.from_user.id
-    temp_message_id = None
     
     try:
         parts = message.text.split()
         if len(parts) < 2:
             bot.send_message(message.chat.id, 
-                #"⚠️ <b>يرجى إدخال teamcode</b>\n"
-                "📝 <b>Usage :</b> <code>/lag 12345678</code>", 
-                reply_to_message_id=message.message_id)
+                             "📝 <b>Usage :</b> <code>/lag 12345678</code>", 
+                             reply_to_message_id=message.message_id)
             return
-            
+
         teamcode = parts[1]
-        
         if not ChEck_Commande(teamcode):
-            bot.send_message(message.chat.id, "❌ <b>Thiếu Dữ Liệu !</b>", reply_to_message_id=message.message_id)
+            bot.send_message(message.chat.id, "❌ <b>Teamcode không hợp lệ!</b>", reply_to_message_id=message.message_id)
             return
-        
-        temp_message_id = send_temp_message(message.chat.id, 
-            f"⏳ <b>Lệnh đang được thực hiện Lag...</b>\n"
-            f"🏷️ TeamCode : <code>{teamcode}</code>",
-            reply_to_message_id=message.message_id)
-        
-        clients_list = get_random_accounts(15)
-        
+
+        clients_list = get_random_accounts(60) 
         if not clients_list:
-            if temp_message_id:
-                delete_message(message.chat.id, temp_message_id)
-            bot.send_message(message.chat.id, "❌ <b>Hiện tại không có tài khoản nào trực tuyến.</b>", reply_to_message_id=message.message_id)
+            bot.send_message(message.chat.id, "❌ <b>Không có tài khoản nào được kết nối hiện tại</b>", reply_to_message_id=message.message_id)
             return
+
+        # Dữ liệu lệnh
+        command_data = {
+            'message': message,
+            'teamcode': teamcode,
+            'user_id': user_id,
+        }
+
+        with lag_queue_lock:
+            lag_queue.append(command_data)
+            queue_position = len(lag_queue)
             
-        success_count = 0
-        threads = []
+            if not lag_process_running:
+                # Nếu không có tiến trình nào đang chạy, bắt đầu ngay lập tức
+                lag_process_running = True
+                threading.Thread(target=lag_process_worker, daemon=True).start()
+                bot.send_message(message.chat.id, 
+                                 f"✅ <b>Lệnh Lag đã được bắt đầu thực hiện ngay lập tức.</b>\n"
+                                 f"🏷️TeamCode : <code>{teamcode}</code>", 
+                                 reply_to_message_id=message.message_id)
+            else:
+                # Nếu có tiến trình đang chạy, xếp vào hàng đợi
+                bot.send_message(message.chat.id, 
+                                 f"⏳ <b>Lệnh Lag đang chờ trong hàng đợi.</b>\n"
+                                 f"🏷️TeamCode : <code>{teamcode}</code>\n"
+                                 f"🔢 <b>Vị trí trong hàng đợi:</b> {queue_position}", 
+                                 reply_to_message_id=message.message_id)
         
-        for i, client in enumerate(clients_list, 1):
-            thread = threading.Thread(target=lambda c=client, sc=success_count: execute_lag_command(c, teamcode, user_id, i))
-            threads.append(thread)
-            thread.start()
-        
-        for thread in threads:
-            thread.join(timeout=35)
-        
-        if temp_message_id:
-            delete_message(message.chat.id, temp_message_id)
-        
-        bot.send_message(message.chat.id, 
-            f"✅ <b>Quá trình Lag đã hoàn tất</b>\n"
-            f"🏷️ TeamCode : <code>{teamcode}</code>\n"
-            f"🔧 Tài khoản được sử dụng : {len(clients_list)}",
-            reply_to_message_id=message.message_id)
-        
+        log_action("LAG_COMMAND_QUEUED" if queue_position > 1 else "LAG_COMMAND_STARTED", user_id, f"TeamCode: {teamcode}, Queue Pos: {queue_position}")
         update_user_activity(user_id)
-        
+
     except Exception as e:
-        if temp_message_id:
-            delete_message(message.chat.id, temp_message_id)
         bot.send_message(message.chat.id, f"❌ <b>حدث خطأ:</b> {str(e)}", reply_to_message_id=message.message_id)
         log_action("LAG_COMMAND_ERROR", user_id, str(e))
-
 # HeX MsG SeT
 @bot.message_handler(func=lambda message: is_command(message, 'hex'))
 def handle_hex_command(message):
